@@ -5,7 +5,9 @@ import subprocess
 import urllib.error
 import urllib.parse
 import urllib.request
+from .gguf import GGUFMetadata
 from .hardware import HardwareProfile
+
 
 QUANT_BITS = {
     "FP16": 16.0,
@@ -62,6 +64,20 @@ class HuggingFaceModelInfo:
     repo_id: str
     params_b: float
     source: str
+
+
+@dataclass
+class GGUFReport:
+    model_name: str
+    architecture: str
+    quantization: str
+    file_size_gb: float
+    native_context: int
+    target_context: int
+    required_gb: float
+    fit_tier: str
+    est_tok_per_sec: str
+    max_gpu_context: int
 
 
 MODEL_CATALOG: list[ModelSpec] = [
@@ -335,3 +351,50 @@ def audit_ollama_models(hw: HardwareProfile) -> list[OllamaAuditEntry] | None:
     except (FileNotFoundError, subprocess.SubprocessError, OSError):
         return None
     return parse_ollama_list(output, hw)
+
+def find_max_gpu_context(
+    params_b: float,
+    quant: str,
+    hw: HardwareProfile,
+    max_cap: int = 131072,
+) -> int:
+    usable_vram = max(0.0, hw.vram_gb - 0.8) if hw.vram_gb > 0 else 0.0
+    if usable_vram <= 0:
+        return 0
+    best = 0
+    for ctx in (2048, 4096, 8192, 16384, 32768, 65536, 131072):
+        if ctx > max_cap:
+            break
+        if estimate_memory_gb(params_b, quant, ctx) <= usable_vram:
+            best = ctx
+    return best
+
+
+def evaluate_gguf_model(
+    meta: GGUFMetadata,
+    hw: HardwareProfile,
+    context_tokens: int | None = None,
+) -> GGUFReport:
+    target_ctx = context_tokens if context_tokens is not None else min(meta.native_context, 32768)
+    kv_cache_gb = max(0.4, (meta.estimated_params_b / 8.0) * (target_ctx / 8192.0) * 0.75)
+    required_gb = round(meta.file_size_gb + kv_cache_gb + 0.6, 2)
+    fit_tier = _classify_fit(required_gb, hw)
+    speed = estimate_tokens_per_sec(meta.estimated_params_b, fit_tier, hw.cpu_cores)
+    max_gpu_ctx = find_max_gpu_context(
+        meta.estimated_params_b,
+        meta.quantization,
+        hw,
+        max_cap=max(meta.native_context, 32768),
+    )
+    return GGUFReport(
+        model_name=meta.model_name,
+        architecture=meta.architecture,
+        quantization=meta.quantization,
+        file_size_gb=meta.file_size_gb,
+        native_context=meta.native_context,
+        target_context=target_ctx,
+        required_gb=required_gb,
+        fit_tier=fit_tier,
+        est_tok_per_sec=speed,
+        max_gpu_context=max_gpu_ctx,
+    )

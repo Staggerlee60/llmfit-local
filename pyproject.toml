@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "llmfit-local"
-version = "0.1.0"
+version = "0.2.0"
 description = "Zero-dependency CLI that inspects your CPU, RAM, and GPU/VRAM to recommend local open-weight LLMs and quantization levels."
 readme = "README.md"
 requires-python = ">=3.10"

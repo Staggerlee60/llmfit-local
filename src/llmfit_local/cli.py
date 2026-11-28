@@ -1,13 +1,17 @@
 import argparse
 from dataclasses import asdict
 import json
+from pathlib import Path
 import sys
 from . import __version__
+from .gguf import inspect_gguf_file
 from .hardware import detect_hardware
 from .models import (
     audit_ollama_models,
     evaluate_custom_model,
+    evaluate_gguf_model,
     fetch_hf_model_info,
+    find_max_gpu_context,
     format_ollama_modelfile,
     recommend_models,
 )
@@ -40,6 +44,11 @@ def main() -> int:
         help="Recommend ONNX INT4 models instead of GGUF / Ollama models.",
     )
     parser.add_argument(
+        "--gguf",
+        type=Path,
+        help="Inspect a local .gguf model file header and check fit/speed on your hardware.",
+    )
+    parser.add_argument(
         "--params",
         type=float,
         help="Evaluate a custom model size in billions of parameters (e.g. --params 22).",
@@ -59,6 +68,11 @@ def main() -> int:
         type=int,
         default=8192,
         help="Target context window in tokens (default: 8192).",
+    )
+    parser.add_argument(
+        "--max-context",
+        action="store_true",
+        help="Show the maximum context window that fits 100%% inside GPU VRAM.",
     )
     parser.add_argument(
         "--modelfile",
@@ -111,6 +125,28 @@ def main() -> int:
         print("-" * 78)
         for item in audit:
             print(f"{item.name:<28} {item.size_gb:>5.1f} GB  {item.fit_tier:<10} {item.note}")
+        return 0
+
+    if args.gguf:
+        try:
+            meta = inspect_gguf_file(args.gguf)
+        except (FileNotFoundError, ValueError, OSError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+
+        report = evaluate_gguf_model(meta, hw, context_tokens=args.context)
+        if args.format == "json":
+            print(json.dumps({"hardware": asdict(hw), "gguf": asdict(report)}, indent=2))
+            return 0
+
+        gpu_label = f"{hw.gpu_name} ({hw.vram_gb:.1f} GB VRAM)" if hw.gpu_name else "None detected (CPU mode)"
+        max_ctx_label = f"{report.max_gpu_context:,} tokens" if report.max_gpu_context > 0 else "N/A (exceeds VRAM)"
+        print(f"Hardware:       {hw.ram_gb:.1f} GB RAM | GPU: {gpu_label}")
+        print(f"GGUF Model:     {report.model_name} ({report.architecture} | {report.quantization})")
+        print(f"File Size:      {report.file_size_gb:.2f} GB | Native Context: {report.native_context:,} tokens")
+        print(f"Target Context: {report.target_context:,} tokens | Est. Total Mem: {report.required_gb:.2f} GB")
+        print(f"Fit Tier:       {report.fit_tier} | Est. Speed: {report.est_tok_per_sec}")
+        print(f"Max GPU Ctx:    {max_ctx_label}")
         return 0
 
     if args.hf:
@@ -173,7 +209,9 @@ def main() -> int:
         print(f"{'Quantization':<14} {'Est. Mem':<12} {'Fit':<12} {'Est. Speed'}")
         print("-" * 64)
         for c in custom_fits:
-            print(f"{c.quantization:<14} {c.required_gb:>5.1f} GB     {c.fit_tier:<12} {c.est_tok_per_sec}")
+            max_ctx = find_max_gpu_context(args.params, c.quantization, hw) if args.max_context else 0
+            ctx_note = f" (max GPU ctx: {max_ctx:,})" if args.max_context and max_ctx > 0 else ""
+            print(f"{c.quantization:<14} {c.required_gb:>5.1f} GB     {c.fit_tier:<12} {c.est_tok_per_sec}{ctx_note}")
         return 0
 
     recs = recommend_models(
@@ -215,6 +253,11 @@ def main() -> int:
     print("-" * 92)
     for r in recs:
         warn = " [!disk]" if r.disk_warning else ""
+        if args.max_context and r.fit_tier == "GPU_FULL":
+            base_q = "Q4_K_M" if args.onnx else r.quantization
+            max_ctx = find_max_gpu_context(r.params_b, base_q, hw)
+            if max_ctx > 0:
+                warn += f" [max {max_ctx // 1024}k ctx]"
         print(
             f"{r.model:<23} {r.quantization:<12} {r.required_gb:>5.1f} GB   "
             f"{r.fit_tier:<10} {r.est_tok_per_sec:<14} {r.runtime_cmd}{warn}"

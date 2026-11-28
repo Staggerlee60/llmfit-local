@@ -1,8 +1,13 @@
+from pathlib import Path
+import struct
+from llmfit_local.gguf import inspect_gguf_file
 from llmfit_local.hardware import HardwareProfile
 from llmfit_local.models import (
     estimate_memory_gb,
     estimate_tokens_per_sec,
     evaluate_custom_model,
+    evaluate_gguf_model,
+    find_max_gpu_context,
     format_ollama_modelfile,
     parse_hf_metadata,
     parse_ollama_list,
@@ -147,3 +152,56 @@ def test_format_ollama_modelfile():
     mf = format_ollama_modelfile("qwen3:14b", context_tokens=32768)
     assert "FROM qwen3:14b" in mf
     assert "PARAMETER num_ctx 32768" in mf
+
+
+def _pack_gguf_kv_str(key: str, val: str) -> bytes:
+    kb = key.encode("utf-8")
+    vb = val.encode("utf-8")
+    return struct.pack("<Q", len(kb)) + kb + struct.pack("<IQ", 8, len(vb)) + vb
+
+
+def _pack_gguf_kv_u32(key: str, val: int) -> bytes:
+    kb = key.encode("utf-8")
+    return struct.pack("<Q", len(kb)) + kb + struct.pack("<II", 4, val)
+
+
+def test_inspect_and_evaluate_gguf_header(tmp_path: Path):
+    gguf_file = tmp_path / "qwen3-8b-q4_k_m.gguf"
+    header = (
+        b"GGUF"
+        + struct.pack("<IQQ", 3, 0, 4)
+        + _pack_gguf_kv_str("general.architecture", "qwen3")
+        + _pack_gguf_kv_str("general.name", "Qwen3-8B")
+        + _pack_gguf_kv_u32("general.file_type", 15)  # Q4_K_M
+        + _pack_gguf_kv_u32("qwen3.context_length", 32768)
+    )
+    gguf_file.write_bytes(header)
+
+    meta = inspect_gguf_file(gguf_file)
+    assert meta.architecture == "qwen3"
+    assert meta.model_name == "Qwen3-8B"
+    assert meta.quantization == "Q4_K_M"
+    assert meta.native_context == 32768
+    assert meta.estimated_params_b == 8.0
+
+    hw = HardwareProfile(
+        os_name="Windows",
+        arch="AMD64",
+        cpu_cores=16,
+        ram_gb=32.0,
+        gpu_name="NVIDIA RTX 4070",
+        vram_gb=12.0,
+        unified_memory=False,
+        free_disk_gb=100.0,
+    )
+    report = evaluate_gguf_model(meta, hw, context_tokens=16384)
+    assert report.fit_tier == "GPU_FULL"
+    assert report.max_gpu_context >= 32768
+
+
+def test_find_max_gpu_context_scales_with_vram():
+    hw_8gb = HardwareProfile("Linux", "x86_64", 8, 32.0, "RTX 4060", 8.0, False, 100.0)
+    hw_24gb = HardwareProfile("Linux", "x86_64", 16, 64.0, "RTX 4090", 24.0, False, 200.0)
+    ctx_8 = find_max_gpu_context(8.0, "Q4_K_M", hw_8gb)
+    ctx_24 = find_max_gpu_context(8.0, "Q4_K_M", hw_24gb)
+    assert 0 < ctx_8 < ctx_24
